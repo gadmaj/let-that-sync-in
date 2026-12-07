@@ -1,0 +1,11 @@
+# fl-sync config for the Surface (Ubuntu ARM64, Hangover Wine).
+# Install as ~/.config/fl-sync/config
+
+# The Wine prefix that holds FL Studio.
+PREFIX="$HOME/Games/flstudio"
+
+# How to start FL Studio here.
+launch_fl() {
+    (cd "$PREFIX/drive_c/Program Files/Image-Line/FL Studio 2024" &&
+        WINEPREFIX="$PREFIX" wine FL64.exe)
+}

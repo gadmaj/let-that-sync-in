@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# fl-launch: sync with Google Drive, open FL Studio, and sync again once FL has
+# closed. Each sync shows in a small terminal window (fl-sync-tui) that can be
+# skipped. FL always opens, whatever happens to the sync.
+#
+# How FL is started on this laptop comes from launch_fl() in
+# ~/.config/fl-sync/config.
+set -uo pipefail
+
+CONF_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/fl-sync
+STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/fl-sync
+BIN=${FL_SYNC_BIN_DIR:-$HOME/.local/bin}
+# shellcheck source=/dev/null
+. "$CONF_DIR/config"
+mkdir -p "$STATE_DIR"
+
+fl_running() { pgrep -u "$USER" -x FL64.exe >/dev/null; }
+
+# Only one launcher at a time. A second click while FL is open does nothing.
+exec 8>"$STATE_DIR/launch.lock"
+flock -n 8 || exit 0
+fl_running && exit 0
+
+# Open a small terminal window running "$@". Returns 1 if no terminal is found.
+open_terminal() {
+    if command -v konsole >/dev/null; then
+        konsole --separate --hide-menubar --hide-tabbar \
+            -p TerminalColumns=86 -p TerminalRows=18 -p tabtitle="FL Sync" -e "$@"
+    elif command -v gnome-terminal >/dev/null; then
+        gnome-terminal --title="FL Sync" --geometry=86x18 --hide-menubar --wait -- "$@"
+    elif command -v ptyxis >/dev/null; then
+        ptyxis --standalone --title "FL Sync" -- "$@"
+    elif command -v kgx >/dev/null; then
+        kgx --title "FL Sync" -- "$@"
+    elif command -v xterm >/dev/null; then
+        xterm -T "FL Sync" -geometry 86x18 -e "$@"
+    else
+        return 1
+    fi
+}
+
+# Run one sync phase in the pop-up window and wait for it. If the window never
+# appears, sync quietly instead. Never blocks FL for long, never fails.
+run_sync() {
+    local phase=$1 flag pid i
+    flag=$(mktemp -u "${XDG_RUNTIME_DIR:-/tmp}/fl-sync-$phase.XXXXXX")
+    open_terminal "$BIN/fl-sync-tui" "$phase" --done-file "$flag" >/dev/null 2>&1 8>&- &
+
+    for ((i = 0; i < 50; i++)); do              # up to 10 s for the window to start
+        [ -e "$flag.started" ] && break
+        sleep 0.2
+    done
+    if [ ! -e "$flag.started" ]; then
+        "$BIN/fl-sync" "$phase" >/dev/null 2>&1 8>&- || true
+        return 0
+    fi
+    pid=$(cat "$flag.started" 2>/dev/null)
+    while [ ! -e "$flag" ]; do                   # finished, skipped, or window gone
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.3
+    done
+    rm -f "$flag" "$flag.started"
+}
+
+run_sync pull
+
+# Start FL and wait for FL64.exe itself: seen running, then gone for a few
+# seconds. Wine's helper processes can linger, so they are not what we watch.
+launch_fl >/dev/null 2>&1 8>&- &
+launcher=$!
+seen=0 gone=0 waited=0
+while :; do
+    sleep 2
+    if fl_running; then
+        seen=1 gone=0
+    elif [ $seen = 1 ]; then
+        gone=$((gone + 2))
+        [ $gone -ge 6 ] && break
+    else
+        waited=$((waited + 2))
+        # FL never appeared: give up once the start command has returned
+        # and a minute has passed.
+        if ! kill -0 "$launcher" 2>/dev/null && [ $waited -ge 60 ]; then exit 1; fi
+        [ $waited -ge 300 ] && exit 1
+    fi
+done
+
+run_sync push

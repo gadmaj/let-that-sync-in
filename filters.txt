@@ -1,0 +1,10 @@
+# fl-sync filters, relative to drive_c/users/g in the Wine prefix.
+# Editing this file forces a --resync on BOTH laptops, so keep it stable.
+- /Documents/Image-Line/FL Studio/Settings/Edge/**
+- /Documents/Image-Line/FLEX/wavetables_cache.bin
+- Thumbs.db
+- desktop.ini
+- *.tmp
++ /Documents/**
++ /Downloads/**
+- **

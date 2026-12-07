@@ -1,0 +1,10 @@
+# fl-sync config for laptop A (Fedora, Bottles Flatpak, bottle "fl test").
+# Install as ~/.config/fl-sync/config
+
+# The Wine prefix that holds FL Studio.
+PREFIX="$HOME/.var/app/com.usebottles.bottles/data/bottles/bottles/fl-test"
+
+# How to start FL Studio here.
+launch_fl() {
+    flatpak run --command=bottles-cli com.usebottles.bottles run -b "fl test" -p FL64
+}

@@ -1,0 +1,5 @@
+# fl-sync filters for the FL Studio "Data" folder (packs, patches, presets).
+# Editing this file forces a re-check on BOTH laptops, so keep it stable.
+- Thumbs.db
+- desktop.ini
+- *.tmp

@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""fl-sync-tui: the small terminal window around fl-sync.
+
+It shows what is being synced with Google Drive. After a few seconds it offers
+a key to skip the wait; the sync then winds down by itself in the background
+and the rest goes next time. Problems never show as errors here: they become
+"could not back up :(" with the reason underneath.
+
+    fl-sync-tui pull|push [--done-file PATH]
+"""
+import collections
+import curses
+import locale
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+SKIP_AFTER = 5.0        # seconds of waiting before the skip key is offered
+FL_SYNC = os.path.join(os.environ.get("FL_SYNC_BIN_DIR") or os.path.expanduser("~/.local/bin"), "fl-sync")
+LABELS = {"user": "projects and settings", "data": "packs"}
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+RE_DONE = re.compile(r"^\S+ \S+ INFO\s+: (.+): (Copied \(.*\)|Deleted|Moved.*|Renamed.*)$")
+RE_DIR = re.compile(r"(?:Do queued copies to|Resync is copying files to)\s+- (Path[12])")
+RE_BYTES = re.compile(r"^Transferred:\s+(\S+ \S*B) / (\S+ \S*B), (\S+%|-), (.+?), ETA (\S+)")
+RE_COUNT = re.compile(r"^Transferred:\s+(\d+) / (\d+), ")
+RE_FLIGHT = re.compile(r"^ \*\s+(.+?):\s*(\d+%)? ?(.*)$")
+
+
+class Run:
+    """Follows one fl-sync run: its event lines and its rclone log."""
+
+    def __init__(self, phase):
+        self.phase = phase
+        self.started = time.time()
+        self.proc = subprocess.Popen(
+            [FL_SYNC, phase], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, start_new_session=True)
+        os.set_blocking(self.proc.stdout.fileno(), False)
+        self.evbuf = b""
+        self.log = None
+        self.logbuf = ""
+        self.pairs = collections.OrderedDict()      # name -> [state, note]
+        self.current = None
+        self.arrow = "•"
+        self.bytes_line = ""
+        self.count_line = ""
+        self.flight = []
+        self._flight_next = []
+        self._section = ""
+        self.recent = collections.deque(maxlen=200)
+        self.result = None                          # ok / fail / partial / offline / busy / skipped
+        self.reason = ""
+
+    # -- input ---------------------------------------------------------------
+    def poll(self):
+        try:
+            chunk = self.proc.stdout.read()
+        except (BlockingIOError, ValueError):
+            chunk = None
+        if chunk:
+            self.evbuf += chunk
+            *lines, self.evbuf = self.evbuf.split(b"\n")
+            for raw in lines:
+                self._event(raw.decode("utf-8", "replace"))
+        if self.log:
+            data = self.log.read()
+            if data:
+                self.logbuf += data
+                *lines, self.logbuf = self.logbuf.split("\n")
+                for line in lines:
+                    self._logline(line)
+
+    def _event(self, line):
+        if not line.startswith("@@ "):
+            return
+        words = line[3:].split(" ")
+        kind = words[0]
+        if kind == "runlog":
+            try:
+                self.log = open(" ".join(words[1:]), "r", errors="replace")
+            except OSError:
+                self.log = None
+        elif kind == "offline":
+            self.result, self.reason = "offline", " ".join(words[1:]) or "no internet"
+        elif kind == "busy":
+            self.result, self.reason = "busy", "an earlier sync is still finishing"
+        elif kind == "result":
+            self.result = self.result or words[1]
+        elif kind == "pair" and len(words) >= 3:
+            name, state, note = words[1], words[2], " ".join(words[3:])
+            self.pairs[name] = [state, note]
+            if state == "start":
+                self.current = name
+                self.arrow, self.bytes_line, self.count_line = "•", "", ""
+                self.flight, self._flight_next = [], []
+            elif name == self.current:
+                self.current = None
+                self.flight = []
+            if state == "fail" and not self.reason:
+                self.reason = note
+
+    def _logline(self, line):
+        m = RE_DIR.search(line)
+        if m:
+            self.arrow = "↓" if m.group(1) == "Path1" else "↑"
+            return
+        m = RE_DONE.match(line)
+        if m:
+            mark = "✗" if m.group(2) == "Deleted" else self.arrow
+            self.recent.append((mark, m.group(1)))
+            return
+        m = RE_BYTES.match(line)
+        if m:
+            self.bytes_line = "" if m.group(2) == "0 B" else "%s / %s, %s, %s, ETA %s" % m.groups()
+            self.flight, self._flight_next, self._section = self._flight_next, [], ""
+            return
+        m = RE_COUNT.match(line)
+        if m:
+            self.count_line = "%s / %s files" % m.groups()
+            return
+        if line.startswith("Transferring:"):
+            self._section = "t"
+        elif line.startswith("Checking:"):
+            self._section = "c"
+        elif self._section == "t":
+            m = RE_FLIGHT.match(line)
+            if m:
+                self._flight_next.append((m.group(1), m.group(2) or "", m.group(3)))
+
+    # -- control -------------------------------------------------------------
+    def running(self):
+        return self.proc.poll() is None
+
+    def skip(self):
+        """Ask fl-sync to wind down. It keeps going in the background."""
+        try:
+            os.kill(self.proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        self.result = "skipped"
+
+    def finish(self):
+        """Work out the final message from fl-sync's exit code."""
+        self.poll()
+        code = self.proc.returncode
+        if self.result in ("skipped", "offline", "busy"):
+            return
+        if code == 0:
+            self.result = "ok"
+        elif code == 10:
+            self.result, self.reason = "offline", self.reason or "no internet"
+        elif code == 12:
+            self.result = "partial"
+        else:
+            self.result = "fail"
+            self.reason = self.reason or "sync problem"
+
+
+def put(win, y, x, text, attr=0):
+    h, w = win.getmaxyx()
+    if 0 <= y < h and x < w:
+        try:
+            win.addnstr(y, x, text, max(0, w - x - 1), attr)
+        except curses.error:
+            pass
+
+
+def clip(name, width):
+    """Shorten a path from the left so the file name stays visible."""
+    width = max(8, width)
+    return name if len(name) <= width else "…" + name[-(width - 1):]
+
+
+def draw(win, run, colors):
+    win.erase()
+    h, w = win.getmaxyx()
+    dim, good, warn = colors
+    elapsed = int(time.time() - run.started)
+    put(win, 0, 1, "syncing files to gdrive", curses.A_BOLD)
+    put(win, 0, max(26, w - 8), "%d:%02d" % divmod(elapsed, 60), dim)
+    put(win, 1, 1, "─" * (w - 3), dim)
+
+    y = 2
+    spin = SPINNER[int(time.time() * 10) % len(SPINNER)]
+    if not run.pairs and run.result is None:
+        put(win, y, 1, spin + " connecting to Google Drive…")
+        y += 1
+    for name, (state, note) in run.pairs.items():
+        label = LABELS.get(name, name)
+        if state == "start":
+            if run.arrow == "↑":
+                doing = "uploading"
+            elif run.arrow == "↓":
+                doing = "downloading"
+            else:
+                doing = "checking what changed…"
+            put(win, y, 1, "%s %-22s %s %s" % (spin, label, run.arrow if run.arrow != "•" else " ", doing))
+            if run.count_line or run.bytes_line:
+                y += 1
+                put(win, y, 5, "  ".join(s for s in (run.count_line, run.bytes_line) if s), dim)
+        elif state in ("uptodate", "done"):
+            put(win, y, 1, "✓ %-22s   %s" % (label, "up to date" if state == "uptodate" else "synced"), good)
+        elif state == "wait":
+            put(win, y, 1, "· %-22s   %s" % (label, note), dim)
+        elif state == "skipped":
+            put(win, y, 1, "· %-22s   skipped, goes next time" % label, dim)
+        else:
+            put(win, y, 1, "· %-22s   not synced" % label, dim)
+        y += 1
+
+    # live file list: what is in flight, then what just finished
+    y += 1
+    room = max(0, h - y - 3)
+    flight = run.flight if run.current else []
+    for name, pct, rest in flight[:room]:
+        right = "%4s  %s" % (pct, rest)
+        put(win, y, 3, "%s %s" % (run.arrow, clip(name, w - len(right) - 10)))
+        put(win, y, max(4, w - len(right) - 3), right, dim)
+        y += 1
+    for mark, name in list(run.recent)[::-1][:max(0, room - len(flight[:room]))]:
+        put(win, y, 3, "%s %s" % (mark, clip(name, w - 8)), dim)
+        y += 1
+
+    put(win, h - 3, 1, "─" * (w - 3), dim)
+    if run.result is None:
+        if time.time() - run.started >= SKIP_AFTER:
+            tail = "open FL now" if run.phase == "pull" else "finish later"
+            put(win, h - 2, 1, "taking a while?  press S to skip and %s" % tail, warn | curses.A_BOLD)
+        else:
+            put(win, h - 2, 1, "one moment…", dim)
+    elif run.result == "ok":
+        put(win, h - 2, 1, "all synced ✓" + ("   opening FL Studio" if run.phase == "pull" else "   safe to close the laptop"), good | curses.A_BOLD)
+    elif run.result == "skipped":
+        put(win, h - 2, 1, "skipped, the rest will sync next time", curses.A_BOLD)
+    elif run.result in ("partial", "busy"):
+        put(win, h - 2, 1, "done for now" + ("  (%s)" % run.reason if run.reason else ""), curses.A_BOLD)
+    else:
+        put(win, h - 2, 1, "could not back up :(", curses.A_BOLD)
+        if run.reason:
+            put(win, h - 1, 1, run.reason, dim)
+    win.refresh()
+
+
+def ui(win, run):
+    curses.curs_set(0)
+    win.nodelay(True)
+    colors = (curses.A_DIM, curses.A_NORMAL, curses.A_NORMAL)
+    try:
+        curses.use_default_colors()
+        curses.init_pair(1, curses.COLOR_GREEN, -1)
+        curses.init_pair(2, curses.COLOR_YELLOW, -1)
+        colors = (curses.A_DIM, curses.color_pair(1), curses.color_pair(2))
+    except curses.error:
+        pass
+
+    while run.running() and run.result != "skipped":
+        run.poll()
+        draw(win, run, colors)
+        key = win.getch()
+        if key in (ord("s"), ord("S")) and time.time() - run.started >= SKIP_AFTER:
+            run.skip()
+        time.sleep(0.1)
+
+    if run.result != "skipped":
+        run.finish()
+    hold = {"ok": 1.2, "skipped": 1.2, "partial": 2.5, "busy": 2.0}.get(run.result, 4.0)
+    end = time.time() + hold
+    while time.time() < end:
+        draw(win, run, colors)
+        if win.getch() != -1 and run.result != "ok":
+            break                       # any key closes a message early
+        time.sleep(0.1)
+
+
+def main():
+    args = sys.argv[1:]
+    phase = args[0] if args and args[0] in ("pull", "push", "sync") else "sync"
+    done_file = args[args.index("--done-file") + 1] if "--done-file" in args else None
+
+    def mark(suffix=""):
+        if done_file:
+            try:
+                with open(done_file + suffix, "w") as f:
+                    f.write(str(os.getpid()))
+            except OSError:
+                pass
+
+    mark(".started")
+    run = Run(phase)
+
+    def closed(signum, frame):          # window closed mid-sync: same as skip
+        if run.running():
+            run.skip()
+        mark()
+        os._exit(0)
+
+    signal.signal(signal.SIGHUP, closed)
+    signal.signal(signal.SIGTERM, closed)
+    try:
+        if sys.stdout.isatty():
+            locale.setlocale(locale.LC_ALL, "")
+            curses.wrapper(ui, run)
+        else:
+            run.proc.wait()
+    except KeyboardInterrupt:
+        if run.running():
+            run.skip()
+    finally:
+        mark()
+
+
+if __name__ == "__main__":
+    main()

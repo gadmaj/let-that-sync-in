@@ -1,0 +1,5 @@
+*.v1
+.stub
+STATE.md
+__pycache__/
+seed-data-once.sh

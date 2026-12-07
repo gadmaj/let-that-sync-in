@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# fl-sync: two-way sync of FL Studio's files between laptops, through Google
+# Drive, with rclone bisync. The same script runs on every laptop; the only
+# per-machine part is ~/.config/fl-sync/config.
+#
+#   fl-sync [pull|push|sync] [--full]   sync every folder pair (the launcher runs this)
+#   fl-sync seed <pair>                 first upload of a pair, from ONE laptop only
+#   fl-sync status                      show what is set up on this laptop
+#
+# Folder pairs (inside the Wine prefix):
+#   user   drive_c/users/<you>/{Documents,Downloads}      projects, samples, settings
+#   data   drive_c/Program Files/.../FL Studio 2024/Data  packs, patches, presets
+#
+# Exit codes: 0 synced / nothing to do, 10 offline, 11 problem (see the log),
+#             12 skipped or busy.
+set -uo pipefail
+
+CONF_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/fl-sync
+STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/fl-sync
+RCLONE=${RCLONE:-$HOME/.local/bin/rclone}
+REMOTE_ROOT=gdrive:FL-Sync
+WINE_USER=$USER
+FL_DIR="Program Files/Image-Line/FL Studio 2024"
+FULL_EVERY=86400          # do a full comparison at least this often (seconds)
+# shellcheck source=/dev/null
+. "$CONF_DIR/config"      # must set PREFIX; may override the settings above
+
+LOG=$STATE_DIR/fl-sync.log      # short history of every run
+RUNLOG=$STATE_DIR/run.log       # full rclone output of the current run (the pop-up reads it)
+mkdir -p "$STATE_DIR"
+
+PAIRS=(user data)
+declare -A P_LOCAL P_REMOTE P_FILTERS P_GUARD P_NOLINK P_LABEL
+P_LOCAL[user]="$PREFIX/drive_c/users/$WINE_USER"
+P_REMOTE[user]="$REMOTE_ROOT/wine-user"
+P_FILTERS[user]="$CONF_DIR/filters.txt"
+P_GUARD[user]="Documents/Image-Line/FL Studio/Projects"
+P_NOLINK[user]="Documents Downloads"
+P_LABEL[user]="projects and settings"
+P_LOCAL[data]="$PREFIX/drive_c/$FL_DIR/Data"
+P_REMOTE[data]="$REMOTE_ROOT/fl-data"
+P_FILTERS[data]="$CONF_DIR/filters-data.txt"
+P_GUARD[data]="Patches"
+P_NOLINK[data]="Patches"
+P_LABEL[data]="packs"
+
+phase=sync FULL=0 SKIPPED=0 RPID=""
+event() { echo "@@ $*"; }                                   # machine-readable, for the pop-up
+say()   { echo "$(date '+%F %T') [$phase] $*" >>"$LOG"; echo "fl-sync: $*" >&2; }
+notify() { notify-send -a "FL Sync" -i emblem-synchronizing "FL Sync" "$*" 2>/dev/null || true; }
+
+# --- stopping early ---------------------------------------------------------
+# One SIGINT asks rclone bisync to wind down cleanly (it finishes the files in
+# flight and saves its state). If it has not exited after 100 s, push harder.
+is_rclone() { [ "$(cat "/proc/$1/comm" 2>/dev/null)" = rclone ]; }
+on_stop() {
+    local pid=$RPID i
+    SKIPPED=1
+    [ -n "$pid" ] && is_rclone "$pid" || return 0
+    kill -INT "$pid" 2>/dev/null
+    (   # watchdog: exits as soon as rclone is gone
+        for ((i = 0; i < 100; i++)); do sleep 1; is_rclone "$pid" || exit 0; done
+        kill -INT "$pid" 2>/dev/null
+        for ((i = 0; i < 10; i++)); do sleep 1; is_rclone "$pid" || exit 0; done
+        kill -KILL "$pid" 2>/dev/null
+    ) >/dev/null 2>&1 &
+}
+trap on_stop INT TERM
+trap '' HUP
+
+# --- helpers ----------------------------------------------------------------
+# One listing of the shared state folder on Drive. It doubles as the "are we
+# online" check and returns the seeded markers and revision stamps.
+STATE_LIST="" PROBE_WHY=""
+probe() {
+    local rc
+    # 1. Is there internet at all? A few seconds at most.
+    if command -v curl >/dev/null &&
+       ! curl -sS -o /dev/null --connect-timeout 4 --max-time 6 https://www.googleapis.com/ 2>>"$RUNLOG"; then
+        PROBE_WHY="no internet"; return 1
+    fi
+    # 2. Ask Drive, patiently: the shared rclone key gets rate-limited.
+    STATE_LIST=$(timeout 40 "$RCLONE" lsf "$REMOTE_ROOT/.state" --files-only \
+        --contimeout 6s --timeout 12s --retries 1 --low-level-retries 10 -vv 2>>"$RUNLOG")
+    rc=$?
+    [ $rc -eq 3 ] && { STATE_LIST=""; return 0; }       # folder not there yet: online, no state
+    [ $rc -ne 0 ] && PROBE_WHY=$(reason_from_log "Google Drive did not answer")
+    return $rc
+}
+
+# Cheap signature of a pair's local files (path, size, time). Only ever
+# compared with this laptop's own earlier signature.
+fingerprint() {
+    "$RCLONE" lsf -R --files-only --format pst --filter-from "${P_FILTERS[$1]}" "${P_LOCAL[$1]}" 2>/dev/null |
+        LC_ALL=C sort | md5sum | cut -d' ' -f1
+}
+
+# Why did rclone fail? Used for the second line under "could not back up :(".
+reason_from_log() {
+    local errs
+    errs=$(grep -aE 'ERROR|CRITICAL|Failed to|pacer: low level retry' "$RUNLOG" 2>/dev/null | tail -n 200)
+    if   grep -qiE 'no such host|server misbehaving|dial tcp|network is unreachable|i/o timeout|TLS handshake|connection refused|connection reset|proxyconnect' <<<"$errs"; then echo "no internet"
+    elif grep -qiE 'invalid_grant|unauthorized_client|deleted_client|invalid_client|token expired|Error 401' <<<"$errs"; then echo "Google sign-in needs renewing"
+    elif grep -qiE 'Quota exceeded|rateLimitExceeded' <<<"$errs"; then echo "Google Drive is busy right now, it will retry next time"
+    elif grep -qi 'max-delete' <<<"$errs"; then echo "too many deletions at once, check the folders"
+    else echo "${1:-sync problem, details in $LOG}"; fi
+}
+
+guard_pair() {   # refuse to sync a missing, empty or symlinked folder
+    local p=$1 l=${P_LOCAL[$1]} d
+    if [ ! -d "$l/${P_GUARD[$p]}" ] || [ -z "$(ls -A "$l/${P_GUARD[$p]}" 2>/dev/null)" ]; then
+        echo "its folder is missing or empty on this laptop"; return 1
+    fi
+    [ -L "$l" ] && { echo "its folder is a link, refusing to follow it"; return 1; }
+    for d in ${P_NOLINK[$p]}; do
+        [ -L "$l/$d" ] && { echo "$d is a link to somewhere else, refusing to sync it"; return 1; }
+    done
+    [ -f "${P_FILTERS[$p]}" ] || { echo "filter file is missing"; return 1; }
+    return 0
+}
+
+# --- one pair ---------------------------------------------------------------
+# Returns 0 ok / nothing to do, 1 failed, 2 skipped.
+sync_pair() {
+    local p=$1 l=${P_LOCAL[$1]} r=${P_REMOTE[$1]} st=$STATE_DIR/$1
+    local why rc=1 revs nrevs fp_before fp_after resync=0 lockfd new old
+    mkdir -p "$st/bisync"
+
+    if ! why=$(guard_pair "$p"); then
+        event "pair $p fail $why"; say "$p: not syncing: $why"; return 1
+    fi
+    if ! grep -qx "$p.seeded" <<<"$STATE_LIST"; then
+        event "pair $p wait first upload to Drive has not finished yet"
+        say "$p: waiting, first upload not finished"; return 2
+    fi
+    exec {lockfd}>"$st/lock"
+    if ! flock -n "$lockfd"; then
+        event "pair $p wait an earlier sync is still finishing"
+        say "$p: busy"; return 2
+    fi
+    rm -f "$st"/bisync/*.lck      # we hold the pair lock, so a bisync lock here is stale
+
+    revs=$(grep -E "^$p\.rev\." <<<"$STATE_LIST" | LC_ALL=C sort)
+    nrevs=$(grep -c . <<<"$revs")
+    fp_before=$(fingerprint "$p")
+
+    # Quick path: Drive has not moved since our last sync and neither have we.
+    if [ -f "$st/initialized" ] && [ ! -f "$st/needs-resync" ] && [ "$FULL" = 0 ] &&
+       [ "$nrevs" = 1 ] && [ "$revs" = "$(cat "$st/rev" 2>/dev/null)" ] &&
+       [ "$fp_before" = "$(cat "$st/fp" 2>/dev/null)" ] &&
+       [ $(( $(date +%s) - $(stat -c %Y "$st/last-full" 2>/dev/null || echo 0) )) -lt "$FULL_EVERY" ]; then
+        event "pair $p uptodate"; say "$p: up to date (quick check)"
+        exec {lockfd}>&-; return 0
+    fi
+
+    local args=(bisync "$l" "$r"
+        --filters-file "${P_FILTERS[$p]}" --workdir "$st/bisync"
+        --create-empty-src-dirs --compare size,modtime
+        --conflict-resolve newer --conflict-loser num --conflict-suffix conflict
+        --suffix-keep-extension
+        --resilient --recover --max-lock 2m
+        --fast-list --transfers 8 --drive-chunk-size 64M
+        --contimeout 15s --retries 1
+        --log-file "$RUNLOG" --log-level INFO --stats 1s --stats-file-name-length 0)
+    if [ ! -f "$st/initialized" ] || [ -f "$st/needs-resync" ]; then
+        # First sync on this laptop, or recovery after a hard failure: merge the
+        # two sides, newest copy of each file wins, nothing is deleted.
+        args+=(--resync --resync-mode newer); resync=1
+    fi
+
+    event "pair $p start"; say "$p: syncing$([ $resync = 1 ] && echo ' (full merge)')"
+    echo "=== fl-sync pair $p ===" >>"$RUNLOG"
+    setsid "$RCLONE" "${args[@]}" "${EXTRA[@]}" </dev/null >/dev/null 2>&1 &
+    RPID=$!
+    while kill -0 "$RPID" 2>/dev/null; do wait "$RPID"; rc=$?; done
+    RPID=""
+
+    if [ "$rc" != 0 ]; then
+        grep -q 'Must run --resync' "$RUNLOG" && touch "$st/needs-resync"
+        exec {lockfd}>&-
+        if [ "$SKIPPED" = 1 ]; then event "pair $p skipped"; say "$p: skipped by user"; return 2; fi
+        why=$(reason_from_log)
+        event "pair $p fail $why"; say "$p: FAILED (rclone exit $rc): $why"
+        grep -E 'ERROR|CRITICAL' "$RUNLOG" | grep -v client_id | tail -n 5 >>"$LOG"
+        return 1
+    fi
+
+    touch "$st/initialized" "$st/last-full"; rm -f "$st/needs-resync"
+    fp_after=$(fingerprint "$p")
+    # Tell the other laptop something changed, but only if we may have uploaded:
+    # our files differed from last time, this was a merge, or the stamp is odd.
+    if [ "$fp_before" != "$(cat "$st/fp" 2>/dev/null)" ] || [ $resync = 1 ] || [ "$nrevs" != 1 ]; then
+        new="$p.rev.$(date +%s)-$(hostname)"
+        if "$RCLONE" touch "$REMOTE_ROOT/.state/$new" 2>>"$RUNLOG"; then
+            for old in $revs; do "$RCLONE" deletefile "$REMOTE_ROOT/.state/$old" 2>>"$RUNLOG"; done
+            echo "$new" >"$st/rev"; echo "$fp_after" >"$st/fp"
+        fi      # stamp failed: leave fp alone so the next run tries again
+    else
+        echo "$revs" >"$st/rev"; echo "$fp_after" >"$st/fp"
+    fi
+    event "pair $p done"; say "$p: synced"
+    exec {lockfd}>&-
+    return 0
+}
+
+# --- commands ---------------------------------------------------------------
+cmd_sync() {
+    local runlock p rc why worst=0
+    exec {runlock}>"$STATE_DIR/run.lock"
+    if ! flock -n "$runlock"; then
+        event "busy"; say "another fl-sync is still running"; exit 12
+    fi
+    : >"$RUNLOG"
+    [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 1000000 ] && { tail -n 2000 "$LOG" >"$LOG.tmp"; mv "$LOG.tmp" "$LOG"; }
+    event "runlog $RUNLOG"
+
+    if ! probe; then
+        why=$PROBE_WHY
+        event "offline $why"; say "could not reach Google Drive: $why"
+        [ "$phase" = push ] && notify "could not back up :(  ($why)"
+        exit 10
+    fi
+    for p in "${PAIRS[@]}"; do
+        [ "$SKIPPED" = 1 ] && { event "pair $p skipped"; worst=2; continue; }
+        sync_pair "$p"; rc=$?
+        [ $rc = 1 ] && worst=1
+        [ $rc = 2 ] && [ $worst = 0 ] && worst=2
+    done
+    case $worst in
+        0) event "result ok";      [ "$phase" = push ] && notify "Saved to Drive. Safe to close the laptop."; exit 0 ;;
+        1) event "result fail";    [ "$phase" = push ] && notify "could not back up :("; exit 11 ;;
+        2) event "result partial"; exit 12 ;;
+    esac
+}
+
+# First upload of one pair. Run it on ONE laptop only, with FL closed. It only
+# adds what Drive is missing and keeps retrying, so it can be re-run safely.
+cmd_seed() {
+    local p=${1:-} why lockfd n=0 seedlog
+    [ -n "${P_LOCAL[$p]:-}" ] || { echo "usage: fl-sync seed <${PAIRS[*]}>" >&2; exit 2; }
+    seedlog=$STATE_DIR/seed-$p.log
+    why=$(guard_pair "$p") || { echo "fl-sync: $p: $why" >&2; exit 11; }
+    mkdir -p "$STATE_DIR/$p"
+    exec {lockfd}>"$STATE_DIR/$p/lock"
+    flock -n "$lockfd" || { echo "fl-sync: $p is already syncing" >&2; exit 12; }
+    say "$p: first upload started (log: $seedlog)"
+    until "$RCLONE" copy "${P_LOCAL[$p]}" "${P_REMOTE[$p]}" --filter-from "${P_FILTERS[$p]}" \
+            --update --create-empty-src-dirs --fast-list --transfers 8 --checkers 16 \
+            --drive-chunk-size 64M --retries 3 --low-level-retries 10 \
+            --log-file "$seedlog" --log-level INFO --stats 1m --stats-one-line; do
+        [ "$SKIPPED" = 1 ] && exit 12
+        n=$((n + 1)); echo "$(date '+%F %T') attempt $n failed, retrying in 60s" >>"$seedlog"; sleep 60
+    done
+    "$RCLONE" mkdir "$REMOTE_ROOT/.state" && "$RCLONE" touch "$REMOTE_ROOT/.state/$p.seeded"
+    say "$p: first upload finished"
+}
+
+cmd_status() {
+    local p st
+    probe && echo "Drive: reachable" || echo "Drive: NOT reachable"
+    for p in "${PAIRS[@]}"; do
+        st=$STATE_DIR/$p
+        printf '%-5s %s\n' "$p" "${P_LABEL[$p]}"
+        printf '      local   %s\n' "${P_LOCAL[$p]}"
+        printf '      drive   %s  (first upload %s)\n' "${P_REMOTE[$p]}" \
+            "$(grep -qx "$p.seeded" <<<"$STATE_LIST" && echo finished || echo 'NOT finished')"
+        printf '      here    %s, last full sync %s\n' \
+            "$([ -f "$st/initialized" ] && echo 'set up' || echo 'not set up yet')" \
+            "$(date -r "$st/last-full" '+%F %T' 2>/dev/null || echo never)"
+    done
+}
+
+EXTRA=()
+case ${1:-sync} in
+    pull|push|sync) phase=$1; shift || true
+        for a in "$@"; do [ "$a" = --full ] && FULL=1 || EXTRA+=("$a"); done
+        cmd_sync ;;
+    seed)   shift; phase=seed; cmd_seed "$@" ;;
+    status) cmd_status ;;
+    *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
