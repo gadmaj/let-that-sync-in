@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# fl-bottle-backup: a one-off archive of the whole FL Studio Wine prefix on
+# Google Drive, separate from the two-way sync. The prefix is packed into 2 GB
+# parts, so an interrupted upload carries on where it stopped. Run it with FL
+# closed. Safe to run again: packing and uploading both resume.
+#
+#   fl-bottle-backup [remote:folder]      default gdrive:FL-Backups
+set -uo pipefail
+
+CONF_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/fl-sync
+RCLONE=${RCLONE:-$HOME/.local/bin/rclone}
+# shellcheck source=/dev/null
+. "$CONF_DIR/config"                      # sets PREFIX
+
+DEST=${1:-gdrive:FL-Backups}
+CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/fl-bottle-backup
+mkdir -p "$CACHE"
+# Reuse an unfinished run from an earlier day instead of packing again.
+work=$(find "$CACHE" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)
+[ -n "$work" ] || work="$CACHE/$(basename "$PREFIX")-$(hostname)-$(date +%F)"
+name=$(basename "$work")
+log=$CACHE/$name.log
+say() { echo "$(date '+%F %T') $*" | tee -a "$log"; }
+
+[ -d "$PREFIX/drive_c" ] || { say "no Wine prefix at $PREFIX"; exit 1; }
+while pgrep -u "$USER" -x FL64.exe >/dev/null; do
+    say "FL Studio is open, waiting for it to close"; sleep 60
+done
+
+if [ ! -e "$work/.packed" ]; then
+    rm -rf "${work:?}"; mkdir -p "$work"
+    say "packing $PREFIX ($(du -sh "$PREFIX" | cut -f1))"
+    # Links inside the prefix are stored as links, never followed.
+    if tar --one-file-system -C "$(dirname "$PREFIX")" -cf - "$(basename "$PREFIX")" |
+        zstd -T0 -3 -q | split -b 2000M -d -a 3 - "$work/$name.tar.zst.part-"; then
+        cat >"$work/RESTORE.txt" <<TXT
+Whole FL Studio Wine prefix "$(basename "$PREFIX")" from $(hostname), packed $(date '+%F %T').
+
+To restore: download every file in this folder into one directory, then
+
+    cat $name.tar.zst.part-* | zstd -d | tar -x -C /where/the/prefix/should/go
+
+That recreates the folder "$(basename "$PREFIX")".
+TXT
+        touch "$work/.packed"
+        say "packed: $(du -sh "$work" | cut -f1) in $(find "$work" -name '*.part-*' | wc -l) parts"
+    else
+        say "packing failed"; exit 1
+    fi
+fi
+
+n=0
+until "$RCLONE" copy "$work" "$DEST/$name" --exclude .packed --update \
+        --transfers 2 --drive-chunk-size 64M --retries 3 --low-level-retries 20 \
+        --log-file "$log" --log-level INFO --stats 5m --stats-one-line; do
+    n=$((n + 1)); say "upload attempt $n stopped, trying again in 60s"; sleep 60
+done
+if "$RCLONE" check "$work" "$DEST/$name" --exclude .packed --one-way --log-file "$log" --log-level NOTICE; then
+    say "backup complete and verified: $DEST/$name"
+    rm -rf "${work:?}"
+else
+    say "upload finished but the check found differences, keeping $work"; exit 1
+fi

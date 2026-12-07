@@ -5,7 +5,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 
 mkdir -p ~/.local/bin ~/.config/fl-sync ~/.local/share/applications
-for f in fl-sync fl-sync-tui fl-launch; do
+for f in fl-sync fl-sync-tui fl-launch fl-bottle-backup; do
     chmod 755 "$here/$f"
     ln -sf "$here/$f" ~/.local/bin/"$f"
 done

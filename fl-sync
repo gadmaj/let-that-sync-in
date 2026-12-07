@@ -6,6 +6,7 @@
 #   fl-sync [pull|push|sync] [--full]   sync every folder pair (the launcher runs this)
 #   fl-sync seed <pair>                 first upload of a pair, from ONE laptop only
 #   fl-sync status                      show what is set up on this laptop
+#   fl-sync login                       renew the Google sign-in (opens a browser)
 #
 # Folder pairs (inside the Wine prefix):
 #   user   drive_c/users/<you>/{Documents,Downloads}      projects, samples, settings
@@ -22,6 +23,8 @@ REMOTE_ROOT=gdrive:FL-Sync
 WINE_USER=$USER
 FL_DIR="Program Files/Image-Line/FL Studio 2024"
 FULL_EVERY=86400          # do a full comparison at least this often (seconds)
+BUSY_MAX_AGE=604800       # ignore another laptop's "uploading" marker after a week
+HOST=$(hostname)          # this laptop's name in the stamps on Drive
 # shellcheck source=/dev/null
 . "$CONF_DIR/config"      # must set PREFIX; may override the settings above
 
@@ -88,6 +91,23 @@ probe() {
     return $rc
 }
 
+# Stamps in the state folder on Drive, per pair:
+#   <pair>.rev.<time>-<host>    Drive is complete as of this upload
+#   <pair>.busy.<time>-<host>   <host> started uploading and has not finished
+# An upload is always bracketed: busy marker first (or nothing is uploaded),
+# then a new rev stamp replaces it. A laptop may only trust its quick check
+# when there is exactly one rev stamp, it is the one it last saw, and nobody
+# is marked busy.
+stamp_put() { timeout 90 "$RCLONE" touch "$REMOTE_ROOT/.state/$1" 2>>"$RUNLOG"; }
+stamp_del() { timeout 60 "$RCLONE" deletefile "$REMOTE_ROOT/.state/$1" 2>>"$RUNLOG"; }
+live_busy() {   # busy markers of pair $1 that have not expired
+    local n t now; now=$(date +%s)
+    grep -E "^$1\.busy\.[0-9]+-" <<<"$STATE_LIST" | while read -r n; do
+        t=${n#"$1".busy.}; t=${t%%-*}
+        [ $((now - t)) -lt "$BUSY_MAX_AGE" ] && echo "$n"
+    done
+}
+
 # Cheap signature of a pair's local files (path, size, time). Only ever
 # compared with this laptop's own earlier signature.
 fingerprint() {
@@ -100,7 +120,7 @@ reason_from_log() {
     local errs
     errs=$(grep -aE 'ERROR|CRITICAL|Failed to|pacer: low level retry' "$RUNLOG" 2>/dev/null | tail -n 200)
     if   grep -qiE 'no such host|server misbehaving|dial tcp|network is unreachable|i/o timeout|TLS handshake|connection refused|connection reset|proxyconnect' <<<"$errs"; then echo "no internet"
-    elif grep -qiE 'invalid_grant|unauthorized_client|deleted_client|invalid_client|token expired|Error 401' <<<"$errs"; then echo "Google sign-in needs renewing"
+    elif grep -qiE 'invalid_grant|unauthorized_client|deleted_client|invalid_client|token expired|Error 401' <<<"$errs"; then echo "Google sign-in needs renewing, run: fl-sync login"
     elif grep -qiE 'Quota exceeded|rateLimitExceeded' <<<"$errs"; then echo "Google Drive is busy right now, it will retry next time"
     elif grep -qi 'max-delete' <<<"$errs"; then echo "too many deletions at once, check the folders"
     else echo "${1:-sync problem, details in $LOG}"; fi
@@ -123,7 +143,7 @@ guard_pair() {   # refuse to sync a missing, empty or symlinked folder
 # Returns 0 ok / nothing to do, 1 failed, 2 skipped.
 sync_pair() {
     local p=$1 l=${P_LOCAL[$1]} r=${P_REMOTE[$1]} st=$STATE_DIR/$1
-    local why rc=1 revs nrevs fp_before fp_after resync=0 lockfd new old
+    local why rc=1 revs nrevs busies mine foreign fp_before fp_after resync=0 changed=0 lockfd new old mybusy=""
     mkdir -p "$st/bisync"
 
     if ! why=$(guard_pair "$p"); then
@@ -142,15 +162,31 @@ sync_pair() {
 
     revs=$(grep -E "^$p\.rev\." <<<"$STATE_LIST" | LC_ALL=C sort)
     nrevs=$(grep -c . <<<"$revs")
+    busies=$(live_busy "$p")
+    mine=$(grep -- "-$HOST\$" <<<"$busies")
+    foreign=$(grep -v -- "-$HOST\$" <<<"$busies" | grep -c .)
     fp_before=$(fingerprint "$p")
+    if [ ! -f "$st/initialized" ] || [ -f "$st/needs-resync" ]; then resync=1; fi
+    # "changed" = this run may upload: our files differ from the last finished
+    # sync, this is a merge, or an earlier upload of ours never finished.
+    if [ $resync = 1 ] || [ -n "$mine" ] || [ "$fp_before" != "$(cat "$st/fp" 2>/dev/null)" ]; then changed=1; fi
 
     # Quick path: Drive has not moved since our last sync and neither have we.
-    if [ -f "$st/initialized" ] && [ ! -f "$st/needs-resync" ] && [ "$FULL" = 0 ] &&
+    if [ $changed = 0 ] && [ "$FULL" = 0 ] && [ -z "$busies" ] &&
        [ "$nrevs" = 1 ] && [ "$revs" = "$(cat "$st/rev" 2>/dev/null)" ] &&
-       [ "$fp_before" = "$(cat "$st/fp" 2>/dev/null)" ] &&
        [ $(( $(date +%s) - $(stat -c %Y "$st/last-full" 2>/dev/null || echo 0) )) -lt "$FULL_EVERY" ]; then
         event "pair $p uptodate"; say "$p: up to date (quick check)"
         exec {lockfd}>&-; return 0
+    fi
+
+    # We may be about to upload: say so on Drive first, or do not upload at all.
+    if [ $changed = 1 ]; then
+        mybusy="$p.busy.$(date +%s)-$HOST"
+        if ! stamp_put "$mybusy"; then
+            why=$(reason_from_log "could not reach Google Drive")
+            event "pair $p fail $why"; say "$p: not syncing, could not mark the upload: $why"
+            exec {lockfd}>&-; return 1
+        fi
     fi
 
     local args=(bisync "$l" "$r"
@@ -162,11 +198,9 @@ sync_pair() {
         --fast-list --transfers 8 --drive-chunk-size 64M
         --contimeout 15s --retries 1
         --log-file "$RUNLOG" --log-level INFO --stats 1s --stats-file-name-length 0)
-    if [ ! -f "$st/initialized" ] || [ -f "$st/needs-resync" ]; then
-        # First sync on this laptop, or recovery after a hard failure: merge the
-        # two sides, newest copy of each file wins, nothing is deleted.
-        args+=(--resync --resync-mode newer); resync=1
-    fi
+    # First sync on this laptop, or recovery after a hard failure: merge the two
+    # sides, newest copy of each file wins, nothing is deleted.
+    [ $resync = 1 ] && args+=(--resync --resync-mode newer)
 
     event "pair $p start"; say "$p: syncing$([ $resync = 1 ] && echo ' (full merge)')"
     echo "=== fl-sync pair $p ===" >>"$RUNLOG"
@@ -187,16 +221,20 @@ sync_pair() {
 
     touch "$st/initialized" "$st/last-full"; rm -f "$st/needs-resync"
     fp_after=$(fingerprint "$p")
-    # Tell the other laptop something changed, but only if we may have uploaded:
-    # our files differed from last time, this was a merge, or the stamp is odd.
-    if [ "$fp_before" != "$(cat "$st/fp" 2>/dev/null)" ] || [ $resync = 1 ] || [ "$nrevs" != 1 ]; then
-        new="$p.rev.$(date +%s)-$(hostname)"
-        if "$RCLONE" touch "$REMOTE_ROOT/.state/$new" 2>>"$RUNLOG"; then
-            for old in $revs; do "$RCLONE" deletefile "$REMOTE_ROOT/.state/$old" 2>>"$RUNLOG"; done
+    if [ $changed = 1 ] || { [ "$nrevs" != 1 ] && [ "$foreign" = 0 ]; }; then
+        # We uploaded (or the stamps need tidying): publish a new rev stamp,
+        # then clear the old ones and our own busy markers.
+        new="$p.rev.$(date +%s)-$HOST"
+        if stamp_put "$new"; then
+            for old in $revs $mybusy $mine; do stamp_del "$old"; done
             echo "$new" >"$st/rev"; echo "$fp_after" >"$st/fp"
-        fi      # stamp failed: leave fp alone so the next run tries again
+        else
+            rm -f "$st/rev"     # busy marker stays up; the next run finishes the job
+        fi
     else
-        echo "$revs" >"$st/rev"; echo "$fp_after" >"$st/fp"
+        # Nothing of ours went up. Only trust the stamp if nobody else is busy.
+        if [ "$foreign" = 0 ] && [ "$nrevs" = 1 ]; then echo "$revs" >"$st/rev"; else rm -f "$st/rev"; fi
+        echo "$fp_after" >"$st/fp"
     fi
     event "pair $p done"; say "$p: synced"
     exec {lockfd}>&-
@@ -270,12 +308,16 @@ cmd_status() {
     done
 }
 
+# Renew the Google sign-in on this laptop. A browser page opens to approve it.
+cmd_login() { exec "$RCLONE" config reconnect "${REMOTE_ROOT%%:*}:" --auto-confirm; }
+
 EXTRA=()
 case ${1:-sync} in
-    pull|push|sync) phase=$1; shift || true
+    pull|push|sync) phase=${1:-sync}; shift || true
         for a in "$@"; do [ "$a" = --full ] && FULL=1 || EXTRA+=("$a"); done
         cmd_sync ;;
     seed)   shift; phase=seed; cmd_seed "$@" ;;
     status) cmd_status ;;
-    *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    login)  cmd_login ;;
+    *) sed -n '2,/^set -/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit 2 ;;
 esac
