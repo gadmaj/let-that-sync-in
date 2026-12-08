@@ -5,6 +5,9 @@
 # closed. Safe to run again: packing and uploading both resume.
 #
 #   fl-bottle-backup [remote:folder]      default gdrive:FL-Backups
+#
+# Exit codes: 0 done and verified, 3 packing or verifying failed (running it
+# again will not help by itself), anything else: interrupted, run it again.
 set -uo pipefail
 
 CONF_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/fl-sync
@@ -22,7 +25,7 @@ name=$(basename "$work")
 log=$CACHE/$name.log
 say() { echo "$(date '+%F %T') $*" | tee -a "$log"; }
 
-[ -d "$PREFIX/drive_c" ] || { say "no Wine prefix at $PREFIX"; exit 1; }
+[ -d "$PREFIX/drive_c" ] || { say "no Wine prefix at $PREFIX"; exit 3; }
 while pgrep -u "$USER" -x FL64.exe >/dev/null; do
     say "FL Studio is open, waiting for it to close"; sleep 60
 done
@@ -31,9 +34,14 @@ if [ ! -e "$work/.packed" ]; then
     rm -rf "${work:?}"; mkdir -p "$work"
     say "packing $PREFIX ($(du -sh "$PREFIX" | cut -f1))"
     # Links inside the prefix are stored as links, never followed.
-    if tar --one-file-system -C "$(dirname "$PREFIX")" -cf - "$(basename "$PREFIX")" |
-        zstd -T0 -3 -q | split -b 2000M -d -a 3 - "$work/$name.tar.zst.part-"; then
-        cat >"$work/RESTORE.txt" <<TXT
+    tar --one-file-system -C "$(dirname "$PREFIX")" -cf - "$(basename "$PREFIX")" 2>>"$log" |
+        zstd -T0 -3 -q | split -b "${PART_SIZE:-2000M}" -d -a 3 - "$work/$name.tar.zst.part-"
+    rcs=("${PIPESTATUS[@]}")
+    # tar exits 1 for warnings such as a file that changed while it was read.
+    if [ "${rcs[0]}" -gt 1 ] || [ "${rcs[1]}" != 0 ] || [ "${rcs[2]}" != 0 ]; then
+        say "packing failed (tar ${rcs[0]}, zstd ${rcs[1]}, split ${rcs[2]}), see $log"; exit 3
+    fi
+    cat >"$work/RESTORE.txt" <<TXT
 Whole FL Studio Wine prefix "$(basename "$PREFIX")" from $(hostname), packed $(date '+%F %T').
 
 To restore: download every file in this folder into one directory, then
@@ -42,11 +50,8 @@ To restore: download every file in this folder into one directory, then
 
 That recreates the folder "$(basename "$PREFIX")".
 TXT
-        touch "$work/.packed"
-        say "packed: $(du -sh "$work" | cut -f1) in $(find "$work" -name '*.part-*' | wc -l) parts"
-    else
-        say "packing failed"; exit 1
-    fi
+    touch "$work/.packed"
+    say "packed: $(du -sh "$work" | cut -f1) in $(find "$work" -name '*.part-*' | wc -l) parts"
 fi
 
 n=0
@@ -59,5 +64,5 @@ if "$RCLONE" check "$work" "$DEST/$name" --exclude .packed --one-way --log-file 
     say "backup complete and verified: $DEST/$name"
     rm -rf "${work:?}"
 else
-    say "upload finished but the check found differences, keeping $work"; exit 1
+    say "upload finished but the check found differences, keeping $work"; exit 3
 fi
